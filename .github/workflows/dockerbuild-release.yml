@@ -1,6 +1,10 @@
 # Builds the operator and notification-adapter images and publishes them to Docker Hub.
 # The image names and versions come from charts/eventmanagement-operator/values.yaml.
 # Published versions are never overwritten, so increment the version when you change an image's source.
+# Known limit of the changed-source check below: it only diffs the push that
+# triggered the run, so if that run fails for a missing version bump, a later
+# push that does not touch the source goes green without publishing. The
+# failed run is the signal to bump the version; do not ignore it.
 name: Build release Docker images
 on:
   push:
@@ -69,9 +73,18 @@ jobs:
               echo "publish=true" >> "$GITHUB_OUTPUT"
               ;;
             200)
-              if [[ "$GITHUB_EVENT_NAME" == push ]] && ! git diff --quiet "$BEFORE" "$GITHUB_SHA" -- "$CONTEXT" ':!*.md'; then
-                echo "::error::$CONTEXT changed, but $IMAGE:$VERSION already exists. Increment its version in values.yaml."
-                exit 1
+              if [[ "$GITHUB_EVENT_NAME" == push ]]; then
+                # BEFORE is all zeros on a first push and may not exist after a
+                # force push; without it we cannot tell whether the source
+                # changed, so fail rather than guess.
+                if ! git cat-file -e "$BEFORE^{commit}" 2>/dev/null; then
+                  echo "::error::$IMAGE:$VERSION already exists and the previous commit ($BEFORE) is not available, so this run cannot tell whether $CONTEXT changed. Increment its version in values.yaml if it did."
+                  exit 1
+                fi
+                if ! git diff --quiet "$BEFORE" "$GITHUB_SHA" -- "$CONTEXT" ':!*.md'; then
+                  echo "::error::$CONTEXT changed, but $IMAGE:$VERSION already exists. Increment its version in values.yaml."
+                  exit 1
+                fi
               fi
               echo "::notice::$IMAGE:$VERSION already exists, nothing to publish"
               echo "publish=false" >> "$GITHUB_OUTPUT"
@@ -96,17 +109,24 @@ jobs:
       - name: Get Git commit timestamps
         if: steps.check.outputs.publish == 'true'
         run: |
-          echo "SOURCE_DATE_EPOCH=$(git log -1 --pretty=%ct)" >> "$GITHUB_ENV"
-          echo "GIT_COMMIT_SHA=$(git rev-parse --short HEAD)" >> "$GITHUB_ENV"
-          echo "CICD_BUILD_TIME=$(date -Iseconds)" >> "$GITHUB_ENV"
+          {
+            echo "SOURCE_DATE_EPOCH=$(git log -1 --pretty=%ct)"
+            echo "GIT_COMMIT_SHA=$(git rev-parse --short HEAD)"
+            echo "CICD_BUILD_TIME=$(date -Iseconds)"
+          } >> "$GITHUB_ENV"
 
       - name: Build and push
+        id: build
         if: steps.check.outputs.publish == 'true'
         uses: docker/build-push-action@v6
+        env:
+          # BuildKit reads SOURCE_DATE_EPOCH from the environment for
+          # reproducible image timestamps; neither Dockerfile declares it
+          # as a build arg.
+          SOURCE_DATE_EPOCH: ${{ env.SOURCE_DATE_EPOCH }}
         with:
           context: ${{ matrix.context }}
           build-args: |
-            SOURCE_DATE_EPOCH=${{ env.SOURCE_DATE_EPOCH }}
             GIT_COMMIT_SHA=${{ env.GIT_COMMIT_SHA }}
             CICD_BUILD_TIME=${{ env.CICD_BUILD_TIME }}
           platforms: linux/amd64,linux/arm64
@@ -126,11 +146,16 @@ jobs:
         env:
           COSIGN_KEY: ${{ secrets.COSIGN_KEY }}
           IMAGE: ${{ steps.values.outputs.image }}:${{ steps.values.outputs.version }}
+          IMAGE_REPO: ${{ steps.values.outputs.image }}
+          DIGEST: ${{ steps.build.outputs.digest }}
         run: |
           if [[ -z "$COSIGN_KEY" ]]; then
             echo "::warning::The COSIGN_KEY secret is not set, so $IMAGE is not signed"
             exit 0
           fi
+          # Sign by digest, not by tag, so the signature covers exactly the
+          # image this run pushed even if the tag moves afterwards.
+          trap 'rm -f cosign.key' EXIT
           echo "$COSIGN_KEY" | base64 --decode > cosign.key
           chmod 600 cosign.key
-          cosign sign --key cosign.key --tlog-upload=true --yes "$IMAGE"
+          cosign sign --key cosign.key --tlog-upload=true --yes "$IMAGE_REPO@$DIGEST"
